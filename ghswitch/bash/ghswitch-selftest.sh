@@ -50,9 +50,17 @@ if [ "$LOCAL_KEYS" = 0 ]; then printf 'note: this git ignores custom keys in a r
 # --- fake ssh: behaves like `ssh host "git-receive-pack 'owner/repo.git'"` against $T/remote and logs the host
 cat >"$T/fakessh" <<'SSH'
 #!/bin/sh
+if [ "${1:-}" = "-G" ]; then
+  printf 'hostname github.com\nuser git\n'
+  exit 0
+fi
 for a in "$@"; do last="$a"; done
-host=""; prev=""
-for a in "$@"; do [ "$a" = "$last" ] && host="$prev"; prev="$a"; done
+host=""
+for a in "$@"; do
+  case "$a" in
+    git@github-*) host="${a#git@}" ;;
+  esac
+done
 echo "$host" >>"$FAKESSH_LOG"
 cd "$FAKESSH_ROOT" || exit 1
 exec sh -c "$last"
@@ -62,7 +70,7 @@ export FAKESSH_LOG="$T/ssh.log" FAKESSH_ROOT="$T/remote" GIT_SSH_COMMAND="$T/fak
 
 mkbare() { git init --bare -q "$T/remote/$1"; }
 mkbare account-a/app.git; mkbare account-b/lib.git; mkbare account-a/app2.git; mkbare account-a/app3.git
-ref_in() { git -C "$T/remote/$1" rev-parse -q --verify refs/heads/main >/dev/null 2>&1; }
+ref_in() { git --git-dir="$T/remote/$1" rev-parse -q --verify refs/heads/main >/dev/null 2>&1; }
 commit() { git commit -q --allow-empty -m "$1"; }
 ZERO=0000000000000000000000000000000000000000
 
@@ -134,6 +142,22 @@ git config -f "$ACCOUNTS" account.account-a.email "$EMAIL_G"
 git config -f "$ACCOUNTS" account.account-b.email "$EMAIL_S"
 git config -f "$ACCOUNTS" account.account-a.dir "$HOME/code/account-a"
 git config -f "$ACCOUNTS" account.account-b.dir "$HOME/code/account-b"
+run "$G" list
+if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -qF 'Configured accounts: 2' &&
+   ! printf '%s' "$OUT" | grep -qE 'account-a|account-b|users\.noreply|id_ed25519|code/account'; then
+  ok "list hides account identifiers and paths by default"
+else
+  bad "list hides account identifiers and paths by default" "$OUT"
+fi
+run "$G" list --details
+if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -qF 'account-a' &&
+   printf '%s' "$OUT" | grep -qF "$EMAIL_G" &&
+   printf '%s' "$OUT" | grep -qF "$HOME/code/account-a"; then
+  ok "list --details explicitly shows configured account details"
+else
+  bad "list --details explicitly shows configured account details" "$OUT"
+fi
+expect_block "list rejects unsupported options" "usage: ghswitch list [--details]" "$G" list --unknown
 expect_block "doctor: guard not installed yet" "not installed" "$G" doctor
 expect_block "doctor: bare github.com is a hole without the stanza" "bare github.com would try default keys" "$G" doctor
 git config -f "$ACCOUNTS" account.account-a.key " ~/.ssh/id_ed25519 "

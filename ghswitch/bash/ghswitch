@@ -933,7 +933,20 @@ cmd_audit() { # history of this repo: any commit by another account?
 
 cmd_list() {
   require_config
-  local a
+  local a show_details=0
+  case "${1:-}" in
+    "") ;;
+    --details)
+      [ "$#" -eq 1 ] || die "usage: ghswitch list [--details]"
+      show_details=1
+      ;;
+    *) die "usage: ghswitch list [--details]" ;;
+  esac
+  if [ "$show_details" -eq 0 ]; then
+    printf 'Configured accounts: %s\n' "$(account_names | awk 'END { print NR+0 }')"
+    printf 'Use "ghswitch list --details" to display account identifiers and key paths.\n'
+    return 0
+  fi
   for a in $(account_names); do
     printf '%-10s login=%s  host=%s  email=%s  key=%s%s\n' "$a" "$(acct "$a" login)" "$(acct "$a" host)" \
       "$(first_email "$a")" "$(acct "$a" key)" "$([ -n "$(acct "$a" dir)" ] && printf '  dir=%s' "$(acct "$a" dir)")"
@@ -1157,7 +1170,7 @@ Every day
 
 Other
   ghswitch audit              does this repository's history contain commits of the other account?
-  ghswitch list | uninstall | help
+  ghswitch list [--details] | uninstall | help
 
 Bypass (deliberate, one command): GHSWITCH_BYPASS=1 git push ...
 Config: $CONFIG

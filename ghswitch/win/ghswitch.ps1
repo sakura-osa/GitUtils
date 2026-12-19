@@ -577,8 +577,15 @@ function Cmd-Audit {
     else { Write-Host "Checked $total commit(s) for account '$pin': $found foreign identity use(s)." -ForegroundColor White -BackgroundColor DarkGreen }
     if($found){exit 1}
 }
-function Cmd-List {
+function Cmd-List([string[]]$ArgsList) {
     Require-Config
+    if (@($ArgsList | Where-Object { $_ -and $_ -ne '--details' }).Count -or $ArgsList.Count -gt 1) { throw 'usage: ghswitch list [--details]' }
+    if ($ArgsList -notcontains '--details') {
+        $count = @(Get-Accounts).Count
+        Write-Host "Configured accounts: $count"
+        Write-Host 'Use "ghswitch list --details" to display account identifiers and key paths.'
+        return
+    }
     foreach ($a in Get-Accounts) { Write-Host ('{0,-10} login={1} host={2} email={3} key={4}{5}' -f $a,(Get-Account $a 'login'),(Get-Account $a 'host'),(Get-FirstEmail $a),(Get-Account $a 'key'),$(if(Get-Account $a 'dir'){" dir=$(Get-Account $a 'dir')"}else{''})) }
 }
 function Cmd-SshSnippet([string[]]$ArgsList) {
@@ -763,7 +770,7 @@ Daily:
 
 Other:
   ghswitch audit
-  ghswitch list
+  ghswitch list [--details]
   ghswitch uninstall
 
 Bypass: `$env:GHSWITCH_BYPASS='1'; git push
@@ -782,7 +789,7 @@ try {
         'doctor' { Cmd-Doctor $Arguments }
         'verify' { Cmd-Verify }
         'audit' { Cmd-Audit }
-        {$_ -in 'list','ls'} { Cmd-List }
+        {$_ -in 'list','ls'} { Cmd-List $Arguments }
         'ssh-snippet' { Cmd-SshSnippet $Arguments }
         {$_ -in 'setup-ssh','ssh-setup'} { Cmd-SetupSsh $Arguments }
         'hook' { Cmd-Hook $Arguments }
