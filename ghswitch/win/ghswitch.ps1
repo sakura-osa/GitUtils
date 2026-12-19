@@ -581,8 +581,11 @@ function Cmd-List([string[]]$ArgsList) {
     Require-Config
     if (@($ArgsList | Where-Object { $_ -and $_ -ne '--details' }).Count -or $ArgsList.Count -gt 1) { throw 'usage: ghswitch list [--details]' }
     if ($ArgsList -notcontains '--details') {
-        $count = @(Get-Accounts).Count
+        $accounts = @(Get-Accounts)
+        $count = $accounts.Count
         Write-Host "Configured accounts: $count"
+        Write-Host ''
+        foreach ($a in $accounts) { Write-Host $a }
         Write-Host 'Use "ghswitch list --details" to display account identifiers and key paths.'
         return
     }

@@ -58,9 +58,9 @@ eval "$(ghswitch env <account-name>)"             # switch the current shell (id
 eval "$(ghswitch env --off)"                   # switch back
 ```
 
-`ghswitch list` displays only the number of configured accounts by default. Use
-`ghswitch list --details` when you explicitly need to see account names, logins,
-email addresses, SSH key paths, and configured directories.
+`ghswitch list` displays the number and names of configured accounts by default.
+It hides their logins, email addresses, SSH hosts and key paths, and directories.
+Use `ghswitch list --details` when you explicitly need to see those details.
 
 `ghswitch use` refuses to bind a repo to an account that does not own it, and changes nothing in that case.
 To allow an organisation an account really belongs to:

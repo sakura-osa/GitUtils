@@ -208,7 +208,7 @@ The guard is installed through global Git hooks. The hook bridge invokes PowerSh
 | `ghswitch doctor [--fix]` | Offline diagnostics; `--fix` applies recognized safe repairs |
 | `ghswitch verify` | Test the GitHub login returned by each SSH alias |
 | `ghswitch audit` | Find commits authored or committed by another configured account |
-| `ghswitch list [--details]` | Count configured accounts; `--details` explicitly shows their identifiers and key paths |
+| `ghswitch list [--details]` | Show configured account names; `--details` explicitly shows their identifiers and key paths |
 | `ghswitch ssh-snippet [--append]` | Print or install the bare-host fail-closed SSH stanza |
 | `ghswitch setup-ssh [--force]` | Generate account keys and update SSH config |
 | `ghswitch version` | Print version |

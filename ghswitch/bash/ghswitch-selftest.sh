@@ -143,11 +143,11 @@ git config -f "$ACCOUNTS" account.account-b.email "$EMAIL_S"
 git config -f "$ACCOUNTS" account.account-a.dir "$HOME/code/account-a"
 git config -f "$ACCOUNTS" account.account-b.dir "$HOME/code/account-b"
 run "$G" list
-if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -qF 'Configured accounts: 2' &&
-   ! printf '%s' "$OUT" | grep -qE 'account-a|account-b|users\.noreply|id_ed25519|code/account'; then
-  ok "list hides account identifiers and paths by default"
+EXPECTED_LIST="$(printf 'Configured accounts: 2\n\naccount-a\naccount-b\nUse "ghswitch list --details" to display account identifiers and key paths.')"
+if [ "$RC" -eq 0 ] && [ "$OUT" = "$EXPECTED_LIST" ]; then
+  ok "list shows account names without other identifying details"
 else
-  bad "list hides account identifiers and paths by default" "$OUT"
+  bad "list shows account names without other identifying details" "$OUT"
 fi
 run "$G" list --details
 if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -qF 'account-a' &&

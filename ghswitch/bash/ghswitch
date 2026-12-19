@@ -944,6 +944,8 @@ cmd_list() {
   esac
   if [ "$show_details" -eq 0 ]; then
     printf 'Configured accounts: %s\n' "$(account_names | awk 'END { print NR+0 }')"
+    printf '\n'
+    for a in $(account_names); do printf '%s\n' "$a"; done
     printf 'Use "ghswitch list --details" to display account identifiers and key paths.\n'
     return 0
   fi
