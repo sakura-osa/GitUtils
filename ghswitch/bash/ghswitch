@@ -1,0 +1,1208 @@
+#!/usr/bin/env bash
+#
+# ghswitch - keep several GitHub accounts apart on one machine.
+#
+# Each repository is bound to ONE account. Three things are enforced so that an account can never
+# become a contributor to the other account's repositories by accident:
+#
+#   1. Push credentials  every push must go through that account's SSH host alias (Host github-xxx),
+#                        and the repository owner must belong to that account.
+#   2. Commit identity   author AND committer e-mail must belong to the repository's account
+#                        (GitHub credits contributors by e-mail).
+#   3. No silent fallback  user.useConfigOnly stops git from guessing an identity, and the
+#                        bare github.com / https remotes are refused.
+#
+# Enforcement is done by global git hooks (core.hooksPath), which also run the repository's own hooks.
+# Needs bash >= 3.2 (the macOS default) and git >= 2.13.
+#
+# Run `ghswitch help` for usage.
+
+CONFIG="${GHSWITCH_CONFIG:-$HOME/.config/ghswitch/accounts}"
+STATE_DIR="$(dirname "$CONFIG")"
+HOOKS_DIR="${GHSWITCH_HOOKS:-$STATE_DIR/hooks}"
+
+# Client-side hooks. All of them are provided so that setting core.hooksPath does not silently
+# disable a repository's own hooks (git-lfs, husky-less setups, ...): they are chained.
+HOOK_NAMES="applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-auto-gc post-rewrite sendemail-validate post-index-change fsmonitor-watchman"
+
+resolve_self() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  printf '%s/%s' "$dir" "$(basename "$src")"
+}
+SELF="$(resolve_self)"
+VERSION_FILE="$(dirname "$SELF")/VERSION"
+if [ ! -r "$VERSION_FILE" ]; then VERSION_FILE="$(dirname "$SELF")/../../VERSION"; fi
+VERSION="unknown"
+if [ -r "$VERSION_FILE" ]; then
+  IFS= read -r VERSION < "$VERSION_FILE" || true
+fi
+
+# ---------------------------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------------------------
+
+die()  { printf 'ghswitch: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'ghswitch: warning: %s\n' "$*" >&2; }
+
+install_hint() {
+  local tool="$1" os
+  os="$(uname -s)"
+  case "$os" in
+    Darwin)
+      case "$tool" in git) printf 'brew install git' ;; *) printf 'brew install gh' ;; esac
+      ;;
+    MINGW*|MSYS*|CYGWIN*)
+      case "$tool" in git) printf 'winget install --id Git.Git -e' ;; *) printf 'winget install --id GitHub.cli -e' ;; esac
+      ;;
+    *)
+      case "$tool" in
+        git) printf 'install git via your package manager (e.g. sudo apt install git)' ;;
+        *) printf 'install gh via https://cli.github.com/ or your package manager' ;;
+      esac
+      ;;
+  esac
+}
+
+check_prereqs() {
+  local require_git="${1:-0}" check_gh="${2:-0}" msg
+  if ! command -v git >/dev/null 2>&1; then
+    msg="git is not installed or not on PATH ($(install_hint git))."
+    if [ "$require_git" -eq 1 ]; then die "$msg"; else warn "$msg"; fi
+  fi
+  if [ "$check_gh" -eq 1 ] && ! command -v gh >/dev/null 2>&1; then
+    warn "gh (GitHub CLI) is not installed; it is a recommended prerequisite ($(install_hint gh))."
+  fi
+}
+
+lc()   { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+if [ -t 1 ]; then
+  C_RED=$'\033[1;31m'
+  C_GREEN=$'\033[1;32m'
+  C_YELLOW=$'\033[1;33m'
+  C_OFF=$'\033[0m'
+else
+  C_RED="" C_GREEN="" C_YELLOW="" C_OFF=""
+fi
+
+res_ok()   { printf '  %s[ ok ]%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+res_warn() { printf '  %s[warn]%s %s\n' "$C_YELLOW" "$C_OFF" "$*"; WARNINGS=$((WARNINGS + 1)); }
+res_fail() { printf '  %s[FAIL]%s %s\n' "$C_RED" "$C_OFF" "$*"; FAILURES=$((FAILURES + 1)); }
+WARNINGS=0
+FAILURES=0
+
+expand_home() {
+  # shellcheck disable=SC2088  # the literal "~/" prefix is exactly what is being matched
+  case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s' "$HOME/${1#\~/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+valid_account_name() {
+  case "$1" in
+    "" | *[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# account configuration (git-config format, so git does the parsing)
+#
+#   [account "<account-name>"]
+#       host  = github-<account-name>       # Host alias from ~/.ssh/config
+#       login = <github-login>              # GitHub user name
+#       owner = some-org                   # optional, repeatable: extra namespaces this account may push to
+#       name  = Your Name
+#       email = REPLACE_ME+<github-login>@users.noreply.github.com   # repeatable
+#       key   = ~/.ssh/id_ed25519
+#       dir   = ~/code/<account-name>       # optional: repos below this directory use this account
+# ---------------------------------------------------------------------------------------------
+
+cfg()       { git config --file "$CONFIG" "$@"; }
+acct()      { cfg --get "account.$1.$2" 2>/dev/null; }
+acct_all()  { cfg --get-all "account.$1.$2" 2>/dev/null; }
+
+default_ssh_key() {
+  local encoded
+  encoded="$(printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '=\n')"
+  printf '~/.ssh/ghswitch/id_ed25519_%s' "$encoded"
+}
+
+account_names() {
+  [ -f "$CONFIG" ] || return 0
+  cfg --name-only --get-regexp '^account\..+\.host$' 2>/dev/null | sed -e 's/^account\.//' -e 's/\.host$//'
+}
+
+acct_exists() {
+  local a
+  for a in $(account_names); do
+    [ "$a" = "$1" ] && return 0
+  done
+  return 1
+}
+
+first_email() { acct_all "$1" email | head -1; }
+
+account_for_host() {
+  local want a
+  want="$(lc "$1")"
+  for a in $(account_names); do
+    [ "$(lc "$(acct "$a" host)")" = "$want" ] && { printf '%s' "$a"; return 0; }
+  done
+  return 1
+}
+
+account_for_email() {
+  local want a e
+  want="$(lc "$1")"
+  [ -n "$want" ] || return 1
+  for a in $(account_names); do
+    for e in $(acct_all "$a" email); do
+      [ "$(lc "$e")" = "$want" ] && { printf '%s' "$a"; return 0; }
+    done
+  done
+  return 1
+}
+
+owner_allowed() { # account owner
+  local want o
+  want="$(lc "$2")"
+  [ "$(lc "$(acct "$1" login)")" = "$want" ] && return 0
+  for o in $(acct_all "$1" owner); do
+    [ "$(lc "$o")" = "$want" ] && return 0
+  done
+  return 1
+}
+
+require_config() {
+  [ -f "$CONFIG" ] || die "no accounts configured yet. Run: ghswitch init"
+  [ -n "$(account_names)" ] || die "$CONFIG has no [account] sections. Run: ghswitch init"
+}
+
+is_placeholder() { case "$1" in *REPLACE_ME*) return 0 ;; esac; return 1; }
+
+# ---------------------------------------------------------------------------------------------
+# remote URL parsing: sets U_KIND (ssh|scp|https), U_HOST, U_OWNER, U_REPO. Returns 1 for local paths.
+# ---------------------------------------------------------------------------------------------
+
+parse_url() {
+  U_KIND=""; U_HOST=""; U_OWNER=""; U_REPO=""
+  local url="$1" path="" re_ssh re_http re_scp
+  re_ssh='^ssh://([^@/]+@)?([^/:]+)(:[0-9]+)?/(.+)$'
+  re_http='^https?://([^@/]+@)?([^/:]+)(:[0-9]+)?/(.+)$'
+  re_scp='^([^@/:]+@)?([A-Za-z0-9._-]+):(.+)$'
+  if [[ $url =~ $re_ssh ]]; then
+    U_KIND=ssh; U_HOST="${BASH_REMATCH[2]}"; path="${BASH_REMATCH[4]}"
+  elif [[ $url =~ $re_http ]]; then
+    U_KIND=https; U_HOST="${BASH_REMATCH[2]}"; path="${BASH_REMATCH[4]}"
+  elif [[ $url != *"://"* ]] && [[ $url =~ $re_scp ]]; then
+    U_KIND=scp; U_HOST="${BASH_REMATCH[2]}"; path="${BASH_REMATCH[3]}"
+  else
+    return 1
+  fi
+  path="${path#/}"; path="${path%/}"; path="${path%.git}"
+  U_OWNER="${path%%/*}"
+  U_REPO="${path#*/}"
+  [ "$U_OWNER" != "$path" ] || U_REPO=""
+  return 0
+}
+
+redact_url() {
+  printf '%s\n' "$1" | sed -E 's#^([[:alpha:]][[:alnum:].+-]*://)[^/@]*@#\1<redacted>@#'
+}
+
+is_bare_github_host() {
+  case "$(lc "$1")" in
+    github.com | www.github.com | ssh.github.com) return 0 ;;
+  esac
+  return 1
+}
+
+# Alias-remotes of the current repo: "remote account owner url", one per line.
+remote_alias_lines() {
+  local r url a
+  git remote -v 2>/dev/null | awk '{print $1, $2}' | sort -u | while read -r r url; do
+    parse_url "$url" || continue
+    a="$(account_for_host "$U_HOST")" || continue
+    printf '%s %s %s %s\n' "$r" "$a" "$U_OWNER" "$url"
+  done
+}
+
+ident_email() { # AUTHOR | COMMITTER
+  git var "GIT_$1_IDENT" 2>/dev/null | sed -n 's/^.*<\(.*\)>.*$/\1/p'
+}
+
+# The account a repository is bound to (ghswitch use / directory rule) ...
+repo_pin() { git config --get ghswitch.account 2>/dev/null; }
+# ... and the account the current shell acts as (eval "$(ghswitch env <account>)").
+shell_account() { printf '%s' "${GHSWITCH_ACCOUNT:-}"; }
+# Whichever is set; check_pins guarantees they agree when both are.
+pinned_account() {
+  local r
+  r="$(repo_pin)"
+  if [ -n "$r" ]; then printf '%s' "$r"; else shell_account; fi
+}
+
+in_repo() { git rev-parse --git-dir >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------------------------------------
+# hooks (internal): `ghswitch hook <name> [args]` is what the generated stubs call
+# ---------------------------------------------------------------------------------------------
+
+hook_block() {
+  local headline="$1"
+  shift
+  {
+    printf '\nghswitch: BLOCKED - %s\n' "$headline"
+    local l
+    for l in "$@"; do printf '  %s\n' "$l"; done
+    printf '  One-off override: GHSWITCH_BYPASS=1 (this guard cannot stop git --no-verify).\n\n'
+  } >&2
+  exit 1
+}
+
+guard_requires_config() {
+  [ -f "$CONFIG" ] && [ -n "$(account_names)" ] && return 0
+  hook_block "the account guard is installed but $CONFIG is missing." \
+    "Run 'ghswitch init', or remove the guard with 'ghswitch uninstall'."
+}
+
+# The shell's account must never override a repository's binding: a "account-b" shell committing in a
+# "account-a" repository is exactly the cross-contribution this tool exists to stop.
+check_pins() {
+  local r s x
+  r="$(repo_pin)"; s="$(shell_account)"
+  for x in "$r" "$s"; do
+    if [ -n "$x" ] && ! acct_exists "$x"; then
+      hook_block "unknown account '$x'." "Known accounts: $(account_names | tr '\n' ' ')"
+    fi
+  done
+  if [ -n "$r" ] && [ -n "$s" ] && [ "$r" != "$s" ]; then
+    hook_block "this shell acts as '$s' (ghswitch env), but this repository belongs to '$r'." \
+      "Switch the shell:  eval \"\$(ghswitch env $r)\"   or   eval \"\$(ghswitch env --off)\""
+  fi
+}
+
+hook_pre_commit() {
+  [ "${GHSWITCH_BYPASS:-}" = 1 ] && return 0
+  guard_requires_config
+
+  local a_email c_email a_acct c_acct pinned accts n expected
+  a_email="$(ident_email AUTHOR)"
+  c_email="$(ident_email COMMITTER)"
+  [ -n "$a_email" ] && [ -n "$c_email" ] ||
+    hook_block "git has no identity for this repository." "Run: ghswitch use <account>"
+
+  a_acct="$(account_for_email "$a_email" || true)"
+  c_acct="$(account_for_email "$c_email" || true)"
+  check_pins
+  pinned="$(pinned_account)"
+
+  accts="$(remote_alias_lines | awk '{print $2}' | sort -u)"
+  n="$(printf '%s' "$accts" | grep -c . || true)"
+  if [ "${n:-0}" -gt 1 ]; then
+    hook_block "this repository has remotes for different accounts:" \
+      "$(printf '%s' "$accts" | tr '\n' ' ')" "A repository must belong to exactly one account."
+  fi
+  if [ -n "$pinned" ] && [ -n "$accts" ] && [ "$accts" != "$pinned" ]; then
+    hook_block "the selected account '$pinned' (repository binding or ghswitch env) does not match the account of its remote: '$accts'." \
+      "Fix the remote, or re-bind with: ghswitch use $accts"
+  fi
+
+  expected="${pinned:-$accts}"
+  if [ -n "$expected" ]; then
+    if [ "$a_acct" != "$expected" ]; then
+      if [ -n "$a_acct" ]; then
+        hook_block "author <$a_email> belongs to account '$a_acct', but this repository belongs to '$expected'." \
+          "Committing would make '$a_acct' a contributor to '$expected'." "Fix it with: ghswitch use $expected"
+      else
+        hook_block "author <$a_email> is not an e-mail of account '$expected'." "Fix it with: ghswitch use $expected"
+      fi
+    fi
+    if [ "$c_acct" != "$expected" ]; then
+      hook_block "committer <$c_email> is not an e-mail of account '$expected'." \
+        "Check GIT_COMMITTER_EMAIL / user.email, or run: ghswitch use $expected"
+    fi
+  elif [ -z "$a_acct" ]; then
+    warn "<$a_email> is not tied to any configured account and this repository has no account remote. Run: ghswitch use <account>"
+  fi
+  return 0
+}
+
+hook_pre_push() { # $1 = stdin ("local_ref local_sha remote_ref remote_sha" lines), $2 = remote name, $3 = url
+  [ "${GHSWITCH_BYPASS:-}" = 1 ] && return 0
+  local input="$1" remote="$2" url="$3" display_url
+  display_url="$(redact_url "$url")"
+  guard_requires_config
+
+  parse_url "$url" || return 0   # local path / unknown form: not GitHub, nothing to guard
+  local host="$U_HOST" owner="$U_OWNER" kind="$U_KIND" acct_name rbound sacct
+  if is_bare_github_host "$host"; then
+    hook_block "push to $display_url does not use an account alias." \
+      "A bare github.com URL ($kind) uses whatever key or credential happens to be found first." \
+      "Fix it with: ghswitch use <account>   (rewrites the remotes to git@<alias>:owner/repo.git)"
+  fi
+  acct_name="$(account_for_host "$host" || true)"
+  [ -n "$acct_name" ] || return 0   # some other host (GitLab, internal server, ...): not ours
+
+  if [ "$kind" = https ]; then
+    hook_block "push to $display_url uses https, which bypasses the SSH key of '$acct_name'." "Use: git@$host:$owner/$U_REPO.git"
+  fi
+  if ! owner_allowed "$acct_name" "$owner"; then
+    hook_block "'$owner' is not a namespace of account '$acct_name' (alias $host)." \
+      "Pushing would make '$acct_name' a contributor to a repository it does not own." \
+      "If '$owner' is an organisation '$acct_name' really belongs to: git config -f $CONFIG --add account.$acct_name.owner $owner"
+  fi
+  check_pins
+  rbound="$(repo_pin)"; sacct="$(shell_account)"
+  if [ -n "$rbound" ] && [ "$rbound" != "$acct_name" ]; then
+    hook_block "repository is bound to '$rbound' but this remote uses account '$acct_name'." "Fix it with: ghswitch use $rbound"
+  fi
+  if [ -n "$sacct" ] && [ "$sacct" != "$acct_name" ]; then
+    hook_block "this shell acts as '$sacct' (ghswitch env) but this remote uses account '$acct_name'." \
+      "Switch the shell:  eval \"\$(ghswitch env $acct_name)\"   or   eval \"\$(ghswitch env --off)\""
+  fi
+
+  # Every commit that would be uploaded must not carry the e-mail of a *different* configured account.
+  local strict lsha rsha range sha ae ce who a bad="" unknown=0 sample=""
+  strict="$(git config --get ghswitch.strict 2>/dev/null || true)"
+  [ "${GHSWITCH_STRICT:-}" = 1 ] && strict=true
+  while read -r _ lsha _ rsha; do
+    [ -n "$lsha" ] || continue
+    [[ $lsha =~ ^0+$ ]] && continue   # deleting a ref
+    if git remote | grep -qx -- "$remote"; then
+      range="$lsha --not --remotes=$remote"
+    elif [[ ! $rsha =~ ^0+$ ]] && git cat-file -e "$rsha" 2>/dev/null; then
+      range="$rsha..$lsha"
+    else
+      range="$lsha"
+    fi
+    # shellcheck disable=SC2086
+    while IFS='|' read -r sha ae ce; do
+      [ -n "$sha" ] || continue
+      for who in "$ae" "$ce"; do
+        a="$(account_for_email "$who" || true)"
+        if [ -n "$a" ] && [ "$a" != "$acct_name" ]; then
+          bad="$bad  $sha  <$who> belongs to account '$a'"$'\n'
+        elif [ -z "$a" ] && [ "$who" != "noreply@github.com" ]; then
+          unknown=$((unknown + 1)); sample="$who"
+        fi
+      done
+    done < <(git log --format='%h|%ae|%ce' $range 2>/dev/null)
+  done <<EOF
+$input
+EOF
+  if [ -n "$bad" ]; then
+    hook_block "outgoing commits carry the identity of another account (target: '$acct_name')." \
+      "$(printf '%s' "$bad")" \
+      "Rewrite them first, e.g.: git rebase -r <base> --exec 'git commit --amend --no-edit --reset-author'"
+  fi
+  if [ "$unknown" -gt 0 ]; then
+    if [ "$strict" = true ] || [ "$strict" = 1 ]; then
+      hook_block "$unknown commit identity(ies) such as <$sample> are not tied to any account (strict mode)."
+    fi
+    warn "$unknown commit identity(ies) such as <$sample> are not tied to any configured account (ignored; set ghswitch.strict=true to block)."
+  fi
+  return 0
+}
+
+hook_chain_local() { # name args... ; runs the repository's own hook, if any
+  local name="$1" gd hook
+  shift
+  gd="$(git rev-parse --git-common-dir 2>/dev/null)" || return 0
+  gd="$(cd "$gd" 2>/dev/null && pwd)" || return 0
+  hook="$gd/hooks/$name"
+  [ -x "$hook" ] || return 0
+  if [ -n "${HOOK_STDIN+x}" ]; then
+    printf '%s\n' "$HOOK_STDIN" | "$hook" "$@"
+  else
+    "$hook" "$@"
+  fi
+  return $?
+}
+
+cmd_hook() {
+  local name="${1:-}"
+  shift
+  case "$name" in
+    pre-commit)
+      hook_pre_commit
+      hook_chain_local "$name" "$@"
+      ;;
+    pre-push)
+      local input
+      input="$(cat)"
+      hook_pre_push "$input" "$@"
+      if [ -n "$input" ]; then HOOK_STDIN="$input"; fi
+      hook_chain_local "$name" "$@"
+      ;;
+    *)
+      hook_chain_local "$name" "$@"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------
+# init
+# ---------------------------------------------------------------------------------------------
+
+ask() { # prompt default -> value on stdout
+  local prompt="$1" def="${2:-}" reply=""
+  if [ -t 0 ]; then
+    if [ -n "$def" ]; then read -r -p "  $prompt [$def]: " reply; else read -r -p "  $prompt: " reply; fi
+  fi
+  printf '%s' "${reply:-$def}"
+}
+
+init_account() { # name default_login default_key
+  local n="$1" login host key name email dir
+  printf '\nAccount "%s"\n' "$n"
+  login="$(ask "GitHub login" "$(acct "$n" login || true)")"
+  [ -n "$login" ] || login="$2"
+  host="$(ask "SSH host alias (Host ... in ~/.ssh/config)" "$(acct "$n" host || true)")"
+  [ -n "$host" ] || host="github-$n"
+  key="$(ask "SSH private key" "$(acct "$n" key || printf '%s' "$3")")"
+  [ -n "$key" ] || key="$(default_ssh_key "$n")"
+  name="$(ask "Commit name" "$(acct "$n" name || true)")"
+  [ -n "$name" ] || name="$(git config --global --get user.name 2>/dev/null || echo "$login")"
+  email="$(ask "Commit e-mail (use <id>+<login>@users.noreply.github.com)" "$(first_email "$n")")"
+  [ -n "$email" ] || email="REPLACE_ME+$login@users.noreply.github.com"
+  dir="$(ask "Directory whose repositories belong to this account (optional)" "$(acct "$n" dir || true)")"
+
+  cfg --replace-all "account.$n.host" "$host"
+  cfg --replace-all "account.$n.login" "$login"
+  cfg --replace-all "account.$n.key" "$key"
+  cfg --replace-all "account.$n.name" "$name"
+  cfg --replace-all "account.$n.email" "$email"
+  if [ -n "$dir" ]; then cfg --replace-all "account.$n.dir" "$dir"; else cfg --unset-all "account.$n.dir" 2>/dev/null || true; fi
+  if is_placeholder "$email"; then printf '  note: e-mail is a placeholder; edit it in %s\n' "$CONFIG"; fi
+  return 0
+}
+
+cmd_init() {
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  [ -t 0 ] || printf 'ghswitch: not interactive, writing defaults. Edit %s afterwards.\n' "$CONFIG"
+  printf 'Configuring accounts in %s\n(press Enter to accept the value in brackets)\n' "$CONFIG"
+  if [ -n "$(account_names)" ]; then
+    local a
+    for a in $(account_names); do init_account "$a" "$(acct "$a" login)" "$(acct "$a" key)"; done
+  else
+    # No account-specific defaults are baked into the script.
+    # shellcheck disable=SC2088  # "~" is stored literally in the config and expanded when used
+    init_account account "" "$(default_ssh_key account)"
+  fi
+  chmod 600 "$CONFIG" 2>/dev/null || true
+  printf '\nSaved. Next: ghswitch install && ghswitch ssh-snippet --append && ghswitch doctor\n'
+}
+
+# ---------------------------------------------------------------------------------------------
+# install / uninstall
+# ---------------------------------------------------------------------------------------------
+
+identity_file() { printf '%s/identity-%s.gitconfig' "$STATE_DIR" "$1"; }
+
+write_hook_stubs() {
+  mkdir -p "$HOOKS_DIR"
+  local h
+  for h in $HOOK_NAMES; do
+    cat >"$HOOKS_DIR/$h" <<EOF
+#!/bin/sh
+# Managed by ghswitch. Runs the account guard, then the repository's own hook (if any).
+G="$SELF"
+[ -x "\$G" ] || G="\$(command -v ghswitch 2>/dev/null)"
+if [ -z "\$G" ]; then
+  echo "ghswitch: executable not found, git hooks are blocked." >&2
+  echo "          Reinstall it, or remove the guard: git config --global --unset core.hooksPath" >&2
+  exit 1
+fi
+exec "\$G" hook "\$(basename "\$0")" "\$@"
+EOF
+    chmod 755 "$HOOKS_DIR/$h"
+  done
+}
+
+cmd_install() {
+  local force=0 a dir idf current
+  [ "${1:-}" = "--force" ] && force=1
+  require_config
+  current="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+  if [ -n "$current" ] && [ "$(expand_home "$current")" != "$HOOKS_DIR" ] && [ "$force" -ne 1 ]; then
+    die "core.hooksPath is already set to '$current'. Re-run with --force to replace it (its hooks would stop running)."
+  fi
+  write_hook_stubs
+  git config --global core.hooksPath "$HOOKS_DIR"
+  git config --global user.useConfigOnly true
+
+  for a in $(account_names); do
+    dir="$(acct "$a" dir)"
+    [ -n "$dir" ] || continue
+    dir="$(expand_home "$dir")"
+    if [ -d "$dir" ]; then dir="$(cd "$dir" 2>/dev/null && pwd -P)" || dir="$dir"; fi
+    case "$dir" in */) ;; *) dir="$dir/" ;; esac
+    idf="$(identity_file "$a")"
+    {
+      printf '# Generated by ghswitch for account "%s". Do not edit.\n' "$a"
+      printf '[user]\n\tname = %s\n\temail = %s\n' "$(acct "$a" name)" "$(first_email "$a")"
+      printf '[ghswitch]\n\taccount = %s\n' "$a"
+    } >"$idf"
+    git config --global --replace-all "includeIf.gitdir/i:$dir.path" "$idf"
+    printf 'Repositories under %s use account "%s".\n' "$dir" "$a"
+  done
+
+  printf 'Installed: hooks in %s, user.useConfigOnly=true.\n' "$HOOKS_DIR"
+  if [ -n "$(git config --global --get user.email 2>/dev/null || true)" ]; then
+    warn "a global user.email is set; repositories outside your account directories fall back to it."
+    warn "Remove it with: git config --global --unset user.email   (and user.name)"
+  fi
+  printf 'Next: ghswitch doctor\n'
+}
+
+cmd_uninstall() {
+  local current key
+  current="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+  if [ -n "$current" ] && [ "$(expand_home "$current")" = "$HOOKS_DIR" ]; then
+    git config --global --unset core.hooksPath
+    printf 'Removed core.hooksPath.\n'
+  fi
+  git config --global --name-only --get-regexp '^includeif\..*\.path$' 2>/dev/null | while read -r key; do
+    case "$(git config --global --get "$key")" in
+      "$STATE_DIR"/identity-*) git config --global --unset-all "$key" && printf 'Removed %s\n' "$key" ;;
+    esac
+  done
+  rm -f "$STATE_DIR"/identity-*.gitconfig
+  printf 'Uninstalled. Accounts in %s were kept; user.useConfigOnly was left as is.\n' "$CONFIG"
+}
+
+# ---------------------------------------------------------------------------------------------
+# use / env / clone
+# ---------------------------------------------------------------------------------------------
+
+bind_repo() { # account force(0|1)
+  local a="$1" force="$2" name email host plan="" problems="" r url kind new rr kk nn
+  name="$(acct "$a" name)"; [ -n "$name" ] || name="$(acct "$a" login)"
+  email="$(first_email "$a")"
+  host="$(acct "$a" host)"
+  if [ -z "$email" ] || is_placeholder "$email"; then
+    die "account '$a' has no real e-mail yet. Edit $CONFIG (or run ghswitch init)."
+  fi
+
+  # Plan first; change nothing if a remote would make this account a contributor to someone else's repository.
+  while read -r r url kind; do
+    [ -n "$r" ] || continue
+    parse_url "$url" || continue
+    if is_bare_github_host "$U_HOST" || account_for_host "$U_HOST" >/dev/null; then
+      if ! owner_allowed "$a" "$U_OWNER"; then
+        problems="$problems  remote '$r' -> $(redact_url "$url") (owner '$U_OWNER')"$'\n'
+        continue
+      fi
+      new="git@$host:$U_OWNER/$U_REPO.git"
+      [ "$new" = "$url" ] || plan="$plan$r|$kind|$new"$'\n'
+    fi
+  done < <(git remote -v | awk '{print $1, $2, $3}' | sort -u)
+
+  if [ -n "$problems" ] && [ "$force" -ne 1 ]; then
+    {
+      printf 'ghswitch: refusing to bind this repository to account "%s":\n%s' "$a" "$problems"
+      printf '  Those repositories are not owned by "%s"; its key would make it a contributor there.\n' "$(acct "$a" login)"
+      printf '  Use the owning account, or add an organisation:  git config -f %s --add account.%s.owner <org>\n' "$CONFIG" "$a"
+    } >&2
+    exit 1
+  fi
+
+  while IFS='|' read -r rr kk nn; do
+    [ -n "$rr" ] || continue
+    case "$kk" in
+      "(fetch)") git remote set-url "$rr" "$nn" ;;
+      "(push)") if [ -n "$(git config --get "remote.$rr.pushurl" 2>/dev/null || true)" ]; then git remote set-url --push "$rr" "$nn"; fi ;;
+    esac
+    printf '  remote %s %s -> %s\n' "$rr" "$kk" "$nn"
+  done <<EOF
+$plan
+EOF
+  git config --local user.name "$name"
+  git config --local user.email "$email"
+  git config --local ghswitch.account "$a"
+  printf 'This repository now belongs to account "%s": %s <%s>\n' "$a" "$name" "$email"
+  if [ -n "$problems" ]; then warn "forced: foreign-owned remotes were left as they are; pushes to them stay blocked."; fi
+  return 0
+}
+
+cmd_use() {
+  local a="" force=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --force) force=1 ;;
+      -*) die "unknown option $arg" ;;
+      *) a="$arg" ;;
+    esac
+  done
+  require_config
+  [ -n "$a" ] || die "usage: ghswitch use <account> [--force]   (accounts: $(account_names | tr '\n' ' '))"
+  acct_exists "$a" || die "unknown account '$a' (accounts: $(account_names | tr '\n' ' '))"
+  in_repo || die "not inside a git repository"
+  bind_repo "$a" "$force"
+}
+
+cmd_env() {
+  local a="${1:-}" key
+  require_config
+  if [ "$a" = "--off" ]; then
+    printf 'unset GHSWITCH_ACCOUNT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_SSH_COMMAND\n'
+    return 0
+  fi
+  if [ -z "$a" ] || ! acct_exists "$a"; then
+    die "usage: eval \"\$(ghswitch env <account>)\"   (or: ghswitch env --off)"
+  fi
+  key="$(expand_home "$(acct "$a" key)")"
+  name="$(acct "$a" name)"
+  [ -n "$name" ] || name="$(acct "$a" login)"
+  printf 'export GHSWITCH_ACCOUNT=%q\n' "$a"
+  printf 'export GIT_AUTHOR_NAME=%q GIT_COMMITTER_NAME=%q\n' "$name" "$name"
+  printf 'export GIT_AUTHOR_EMAIL=%q GIT_COMMITTER_EMAIL=%q\n' "$(first_email "$a")" "$(first_email "$a")"
+  printf 'export GIT_SSH_COMMAND=%q\n' "ssh -i $key -o IdentitiesOnly=yes -o IdentityAgent=none"
+}
+
+cmd_clone() {
+  local a="${1:-}" spec="${2:-}" dest="${3:-}" url
+  require_config
+  [ -n "$a" ] && [ -n "$spec" ] || die "usage: ghswitch clone <account> <owner/repo | url> [dir]"
+  acct_exists "$a" || die "unknown account '$a'"
+  if parse_url "$spec"; then
+    :
+  else
+    case "$spec" in
+      */*) U_OWNER="${spec%%/*}"; U_REPO="${spec#*/}"; U_REPO="${U_REPO%.git}" ;;
+      *) die "cannot understand '$spec' (expected owner/repo or a URL)" ;;
+    esac
+  fi
+  url="git@$(acct "$a" host):$U_OWNER/$U_REPO.git"
+  owner_allowed "$a" "$U_OWNER" ||
+    warn "'$U_OWNER' is not a namespace of '$a': this clone is read-only in practice, pushes will be blocked."
+  [ -n "$dest" ] || dest="$U_REPO"
+  git clone "$url" "$dest" || exit $?
+  (cd "$dest" && bind_repo "$a" 1)
+}
+
+# ---------------------------------------------------------------------------------------------
+# status / doctor / verify / audit
+# ---------------------------------------------------------------------------------------------
+
+cmd_status() {
+  require_config
+  in_repo || die "not inside a git repository (try: ghswitch doctor)"
+  local pinned a_email a_acct rc out lh
+  pinned="$(pinned_account)"
+  a_email="$(ident_email AUTHOR)"
+  a_acct="$(account_for_email "$a_email" || true)"
+  printf 'Repository : %s\n' "$(git rev-parse --show-toplevel)"
+  printf 'Bound to   : %s\n' "$(repo_pin | grep . || printf '<none> (run: ghswitch use <account>)')"
+  if [ -n "$(shell_account)" ]; then printf 'Shell acts : %s (ghswitch env)\n' "$(shell_account)"; fi
+  printf 'Identity   : %s <%s>  -> account: %s\n' "$(git var GIT_AUTHOR_IDENT 2>/dev/null | sed 's/ <.*//')" "${a_email:-?}" "${a_acct:-<none>}"
+  printf 'Remotes    :\n'
+  git remote -v | awk '{print $1, $2, $3}' | sort -u | while read -r r url kind; do
+    local display_url
+    display_url="$(redact_url "$url")"
+    if parse_url "$url"; then
+      if is_bare_github_host "$U_HOST"; then
+        printf '  %-8s %s %s  [BARE github.com: not allowed to push]\n' "$r" "$display_url" "$kind"
+      elif a="$(account_for_host "$U_HOST")"; then
+        if owner_allowed "$a" "$U_OWNER"; then
+          printf '  %-8s %s %s  [account %s]\n' "$r" "$display_url" "$kind" "$a"
+        else
+          printf '  %-8s %s %s  [account %s, but owner %s is foreign: push blocked]\n' "$r" "$display_url" "$kind" "$a" "$U_OWNER"
+        fi
+      else
+        printf '  %-8s %s %s\n' "$r" "$display_url" "$kind"
+      fi
+    else
+      printf '  %-8s %s %s\n' "$r" "$display_url" "$kind"
+    fi
+  done
+  lh="$(git config --local --get core.hooksPath 2>/dev/null || true)"
+  if [ -n "$lh" ] && [ "$(expand_home "$lh")" != "$HOOKS_DIR" ]; then
+    printf 'WARNING    : this repository sets its own core.hooksPath (%s); the ghswitch guard does NOT run here.\n' "$lh"
+  fi
+  out="$(hook_pre_commit 2>&1)"; rc=$?
+  if [ $rc -eq 0 ]; then
+    printf '%sCommit guard: OK%s%s\n' "$C_GREEN" "$C_OFF" "$([ -n "$out" ] && printf ' (%s)' "$out")"
+  else
+    printf '%sCommit guard: WOULD BLOCK%s\n%s\n' "$C_RED" "$C_OFF" "$out"
+    return 1
+  fi
+}
+
+# GHSWITCH_SSH_CONFIG=/path/to/config makes doctor/verify use that file (ssh -F), e.g. for an unusual layout.
+ssh_effective() {
+  if [ -n "${GHSWITCH_SSH_CONFIG:-}" ]; then ssh -F "$GHSWITCH_SSH_CONFIG" -G "$1" 2>/dev/null; else ssh -G "$1" 2>/dev/null; fi
+}
+
+ssh_login() { # host -> prints ssh -T output
+  local opts=()
+  [ -n "${GHSWITCH_SSH_CONFIG:-}" ] && opts=(-F "$GHSWITCH_SSH_CONFIG")
+  ssh "${opts[@]}" -T -o BatchMode=yes -o ConnectTimeout=10 "git@$1" 2>&1 || true
+}
+
+cmd_doctor() {
+  local fix=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --fix) fix=1 ;;
+      *) die "usage: ghswitch doctor [--fix]" ;;
+    esac
+  done
+  printf 'Prerequisites\n'
+  command -v git >/dev/null 2>&1 && res_ok "git found ($(command -v git))" || res_fail "git missing ($(install_hint git))"
+  command -v gh  >/dev/null 2>&1 && res_ok "gh found ($(command -v gh))"   || res_warn "gh missing ($(install_hint gh))"
+
+  require_config
+  local a host key raw_key hp seen_hosts="" seen_emails="" seen_keys="" e dir ids ia
+  if [ "$fix" -eq 1 ]; then
+    for a in $(account_names); do
+      raw_key="$(acct "$a" key)"
+      key="$(printf '%s' "$raw_key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      if [ "$raw_key" != "$key" ]; then
+        cfg --replace-all "account.$a.key" "$key" || die "could not normalize SSH key path for account '$a'"
+        printf '  [fix] trimmed whitespace from account %s SSH key path\n' "$a"
+      fi
+    done
+    if command -v ssh >/dev/null 2>&1 && ! ssh_bare_is_fail_closed; then
+      write_ssh_fail_closed_config || die "could not update SSH config"
+      printf '  [fix] added fail-closed github.com stanza to %s\n' "$(ssh_config_path)"
+    fi
+  fi
+  printf 'Global git\n'
+  hp="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+  if [ -n "$hp" ] && [ "$(expand_home "$hp")" = "$HOOKS_DIR" ] && [ -x "$HOOKS_DIR/pre-push" ]; then
+    res_ok "guard hooks installed ($HOOKS_DIR)"
+  else
+    res_fail "guard hooks not installed (core.hooksPath='${hp:-unset}'). Run: ghswitch install"
+  fi
+  if [ "$(git config --global --get user.useConfigOnly 2>/dev/null || true)" = true ]; then
+    res_ok "user.useConfigOnly=true (git never guesses an identity)"
+  else
+    res_fail "user.useConfigOnly is not true. Run: ghswitch install"
+  fi
+  if [ -z "$(git config --global --get user.email 2>/dev/null || true)" ]; then
+    res_ok "no global user.email fallback"
+  else
+    res_warn "global user.email is set; unbound repositories fall back to it"
+  fi
+
+  for a in $(account_names); do
+    printf '\nAccount %s\n' "$a"
+    host="$(acct "$a" host)"
+    raw_key="$(acct "$a" key)"
+    key="$(printf '%s' "$raw_key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ "$raw_key" != "$key" ]; then
+      res_fail "key path for account '$a' has surrounding whitespace; run: ghswitch doctor --fix"
+    fi
+    key="$(expand_home "$key")"
+    [ -n "$host" ] && [ -n "$(acct "$a" login)" ] || res_fail "host/login missing in $CONFIG"
+    if [ -f "$key" ]; then res_ok "key $key exists"; else res_fail "key $key not found"; fi
+    for e in $(acct_all "$a" email); do
+      if is_placeholder "$e"; then res_fail "e-mail '$e' is a placeholder"; else res_ok "e-mail $e"; fi
+      case " $seen_emails " in *" $(lc "$e") "*) res_fail "e-mail $e is also used by another account" ;; esac
+      seen_emails="$seen_emails $(lc "$e")"
+    done
+    case " $seen_hosts " in *" $(lc "$host") "*) res_fail "host alias $host is used twice" ;; esac
+    case " $seen_keys " in *" $key "*) res_fail "key $key is used by two accounts" ;; esac
+    seen_hosts="$seen_hosts $(lc "$host")"; seen_keys="$seen_keys $key"
+
+    if command -v ssh >/dev/null 2>&1; then
+      ids="$(ssh_effective "$host")"
+      if ! printf '%s\n' "$ids" | grep -qi '^hostname github\.com$'; then
+        res_fail "ssh alias '$host' is missing in ~/.ssh/config or does not point to github.com"
+      else
+        res_ok "ssh alias $host -> github.com"
+        if printf '%s\n' "$ids" | grep -qi '^identitiesonly yes$'; then res_ok "IdentitiesOnly yes"; else res_fail "alias $host needs 'IdentitiesOnly yes'"; fi
+        ia="$(printf '%s\n' "$ids" | awk 'tolower($1)=="identityagent"{print tolower($2); exit}')"
+        if [ "$ia" = none ]; then res_ok "IdentityAgent none"; else res_warn "alias $host lacks 'IdentityAgent none' (an agent could offer other keys)"; fi
+        ids="$(printf '%s\n' "$ids" | awk 'tolower($1)=="identityfile"{print $2}' | while read -r f; do
+          case "$(lc "$f")" in none|nul|/dev/null) continue ;; esac
+          expand_home "$f"; printf '\n'
+        done)"
+        if printf '%s\n' "$ids" | grep -qx -- "$key"; then res_ok "alias uses $key"; else res_fail "alias $host does not use $key"; fi
+        if [ "$(printf '%s\n' "$ids" | grep -c .)" -eq 1 ]; then res_ok "alias offers only that key"; else res_warn "alias $host offers several keys"; fi
+      fi
+    fi
+    dir="$(acct "$a" dir)"
+    if [ -n "$dir" ]; then
+      dir="$(expand_home "$dir")"
+      if [ -d "$dir" ]; then dir="$(cd "$dir" 2>/dev/null && pwd -P)" || dir="$dir"; fi
+      case "$dir" in */) ;; *) dir="$dir/" ;; esac
+      if [ "$(git config --global --get "includeIf.gitdir/i:$dir.path" 2>/dev/null || true)" = "$(identity_file "$a")" ]; then
+        res_ok "repositories under $dir use this account"
+      else
+        res_fail "directory rule for $dir missing. Run: ghswitch install"
+      fi
+    fi
+  done
+
+  printf '\nFallbacks\n'
+  if command -v ssh >/dev/null 2>&1; then
+    ids="$(ssh_effective github.com | awk 'tolower($1)=="identityfile"{print $2}')"
+    actual="$(printf '%s\n' "$ids" | while read -r f; do
+      case "$(lc "$f")" in none|nul|/dev/null) continue ;; esac
+      [ -n "$f" ] && printf '%s\n' "$f"
+    done)"
+    if [ -n "$ids" ] && [ -z "$actual" ] && printf '%s\n' "$ids" | grep -Eqi '(^|[[:space:]])(none|nul|/dev/null)$'; then
+      res_ok "bare github.com cannot authenticate (fail-closed stanza present)"
+    else
+      res_fail "bare github.com would try default keys (e.g. id_ed25519) and silently act as the wrong account."
+      printf '         Add this to ~/.ssh/config:  (ghswitch ssh-snippet)\n'
+    fi
+  else
+    res_warn "ssh not found; ssh checks skipped"
+  fi
+
+  if [ "$FAILURES" -ne 0 ]; then
+    printf '\n%s%d problem(s), %d warning(s)%s\n' "$C_RED" "$FAILURES" "$WARNINGS" "$C_OFF"
+  elif [ "$WARNINGS" -ne 0 ]; then
+    printf '\n%s%d problem(s), %d warning(s)%s\n' "$C_YELLOW" "$FAILURES" "$WARNINGS" "$C_OFF"
+  else
+    printf '\n%s%d problem(s), %d warning(s)%s\n' "$C_GREEN" "$FAILURES" "$WARNINGS" "$C_OFF"
+  fi
+  [ "$FAILURES" -eq 0 ]
+}
+
+cmd_verify() { # network: which GitHub user does each alias really authenticate as?
+  require_config
+  command -v ssh >/dev/null 2>&1 || die "ssh not found"
+  local a host out login bad=0
+  for a in $(account_names); do
+    host="$(acct "$a" host)"
+    out="$(ssh_login "$host")"
+    login="$(printf '%s' "$out" | sed -n 's/^Hi \([^!]*\)!.*/\1/p')"
+    if [ "$(lc "$login")" = "$(lc "$(acct "$a" login)")" ]; then
+      res_ok "$host authenticates as $login"
+    elif [ -n "$login" ]; then
+      res_fail "$host authenticates as '$login' but account '$a' expects '$(acct "$a" login)' (wrong key?)"; bad=1
+    else
+      res_fail "$host: could not authenticate ($(printf '%s' "$out" | head -1))"; bad=1
+    fi
+  done
+  out="$(ssh_login github.com)"
+  login="$(printf '%s' "$out" | sed -n 's/^Hi \([^!]*\)!.*/\1/p')"
+  if [ -n "$login" ]; then
+    res_fail "bare github.com authenticates as '$login' - add the fail-closed stanza (ghswitch ssh-snippet)"; bad=1
+  else
+    res_ok "bare github.com is rejected (good)"
+  fi
+  if [ "$bad" -eq 0 ]; then
+    printf '\n%sGHSWITCH VERIFY: PASS%s\n' "$C_GREEN" "$C_OFF"
+  else
+    printf '\n%sGHSWITCH VERIFY: FAIL%s\n' "$C_RED" "$C_OFF"
+  fi
+  [ "$bad" -eq 0 ]
+}
+
+cmd_audit() { # history of this repo: any commit by another account?
+  require_config
+  in_repo || die "not inside a git repository"
+  local pinned expected accts found=0 sha ae ce a who total=0
+  pinned="$(pinned_account)"
+  accts="$(remote_alias_lines | awk '{print $2}' | sort -u)"
+  expected="${pinned:-$accts}"
+  [ -n "$expected" ] || die "this repository is not bound to an account yet (ghswitch use <account>)"
+  [ "$(printf '%s' "$expected" | grep -c .)" -eq 1 ] || die "ambiguous account for this repository: $(printf '%s' "$expected" | tr '\n' ' ')"
+  while IFS='|' read -r sha ae ce; do
+    total=$((total + 1))
+    for who in "$ae" "$ce"; do
+      a="$(account_for_email "$who" || true)"
+      if [ -n "$a" ] && [ "$a" != "$expected" ]; then
+        printf '  %s  <%s> belongs to account %s\n' "$sha" "$who" "$a"; found=$((found + 1))
+      fi
+    done
+  done < <(git log --all --format='%h|%ae|%ce')
+  if [ "$found" -ne 0 ]; then
+    printf '%sChecked %d commit(s) in repository of account "%s": %d foreign identity use(s).%s\n' "$C_RED" "$total" "$expected" "$found" "$C_OFF"
+  else
+    printf '%sChecked %d commit(s) in repository of account "%s": %d foreign identity use(s).%s\n' "$C_GREEN" "$total" "$expected" "$found" "$C_OFF"
+  fi
+  [ "$found" -eq 0 ]
+}
+
+cmd_list() {
+  require_config
+  local a
+  for a in $(account_names); do
+    printf '%-10s login=%s  host=%s  email=%s  key=%s%s\n' "$a" "$(acct "$a" login)" "$(acct "$a" host)" \
+      "$(first_email "$a")" "$(acct "$a" key)" "$([ -n "$(acct "$a" dir)" ] && printf '  dir=%s' "$(acct "$a" dir)")"
+  done
+}
+
+ssh_config_path() {
+  local config="${GHSWITCH_SSH_CONFIG:-$HOME/.ssh/config}"
+  expand_home "$config"
+}
+
+ssh_fail_closed_block() {
+  cat <<'EOF'
+# BEGIN ghswitch github.com
+# Add to ~/.ssh/config. A bare github.com host must never authenticate: without this stanza ssh
+# silently tries the default keys (e.g. ~/.ssh/id_ed25519) and the push happens as the wrong account.
+Host github.com
+    IdentityFile none
+    IdentityFile /dev/null
+    IdentitiesOnly yes
+    IdentityAgent none
+# END ghswitch github.com
+EOF
+}
+
+cmd_ssh_snippet() {
+  local arg append=0 config block
+  for arg in "$@"; do
+    case "$arg" in
+      --append) append=1 ;;
+      *) die "usage: ghswitch ssh-snippet [--append]" ;;
+    esac
+  done
+  block="$(ssh_fail_closed_block)"
+  if [ "$append" -eq 0 ]; then
+    printf '%s\n' "$block"
+    return
+  fi
+  config="$(ssh_config_path)"
+  mkdir -p "$(dirname "$config")" || die "could not create SSH config directory"
+  touch "$config" || die "could not create SSH config: $config"
+  setup_ssh_config "$config" "$block" github.com || die "could not update SSH config: $config"
+  exclude_ghswitch_hosts_from_ssh_wildcard "$config" github.com || die "could not update SSH wildcard exclusions: $config"
+  printf 'SSH config updated: %s\n' "$config"
+}
+
+ssh_bare_is_fail_closed() {
+  local ids actual
+  ids="$(ssh_effective github.com | awk 'tolower($1)=="identityfile"{print $2}')"
+  actual="$(printf '%s\n' "$ids" | while read -r f; do
+    case "$(lc "$f")" in none|nul|/dev/null) continue ;; esac
+    [ -n "$f" ] && printf '%s\n' "$f"
+  done)"
+  [ -n "$ids" ] && [ -z "$actual" ] &&
+    printf '%s\n' "$ids" | grep -Eqi '(^|[[:space:]])(none|nul|/dev/null)$'
+}
+
+write_ssh_fail_closed_config() {
+  local config block
+  config="$(ssh_config_path)"
+  mkdir -p "$(dirname "$config")" || return 1
+  touch "$config" || return 1
+  block="$(ssh_fail_closed_block)"
+  setup_ssh_config "$config" "$block" github.com || return 1
+  exclude_ghswitch_hosts_from_ssh_wildcard "$config" github.com
+}
+
+setup_ssh_config() {
+  local config="$1" block="$2" marker="$3" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/ghswitch-ssh.XXXXXX")" || return 1
+  awk -v marker="$marker" '
+    $0 ~ "^# BEGIN ghswitch " marker "$" { skip=1; next }
+    skip && $0 ~ "^# END ghswitch " marker "$" { skip=0; next }
+    skip { next }
+    $0 ~ "^Host[[:space:]]+" marker "[[:space:]]*$" { skip_host=1; next }
+    skip_host && $0 ~ "^Host[[:space:]]+" { skip_host=0 }
+    skip_host { next }
+    !skip_host { print }
+  ' "$config" >"$tmp"
+  printf '\n%s\n' "$block" >>"$tmp"
+  mv "$tmp" "$config"
+}
+
+exclude_ghswitch_hosts_from_ssh_wildcard() {
+  local config="$1" hosts="$2" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/ghswitch-ssh.XXXXXX")" || return 1
+  awk -v hosts="$hosts" '
+    BEGIN { host_count = split(hosts, excluded, /[[:space:]]+/) }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*[Hh][Oo][Ss][Tt][[:space:]]+/) {
+        head = line
+        comment = ""
+        if (match(head, /[[:space:]]+#/)) {
+          comment = substr(head, RSTART)
+          head = substr(head, 1, RSTART - 1)
+        }
+        count = split(head, fields, /[[:space:]]+/)
+        wildcard = 0
+        for (i = 1; i <= count; i++) if (fields[i] == "*") wildcard = 1
+        if (wildcard) {
+          sub(/[[:space:]]+$/, "", head)
+          additions = ""
+          for (i = 1; i <= host_count; i++) {
+            if (excluded[i] == "") continue
+            found = 0
+            for (j = 1; j <= count; j++) {
+              if (tolower(fields[j]) == tolower("!" excluded[i])) found = 1
+            }
+            if (!found) additions = additions " !" excluded[i]
+          }
+          line = head additions comment
+        }
+      }
+      print line
+    }
+  ' "$config" >"$tmp"
+  mv "$tmp" "$config"
+}
+
+cmd_setup_ssh() {
+  local force=0 arg a key email host marker block ssh_config public_keys="" wildcard_hosts="github.com"
+  for arg in "$@"; do
+    case "$arg" in
+      --force) force=1 ;;
+      -*) die "unknown option $arg" ;;
+      *) die "usage: ghswitch setup-ssh [--force]" ;;
+    esac
+  done
+  require_config
+  command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen was not found on PATH"
+  ssh_config="${GHSWITCH_SSH_CONFIG:-$HOME/.ssh/config}"
+  mkdir -p "$(dirname "$ssh_config")"
+  chmod 700 "$(dirname "$ssh_config")" 2>/dev/null || true
+  touch "$ssh_config"
+  chmod 600 "$ssh_config" 2>/dev/null || true
+
+  for a in $(account_names); do
+    host="$(acct "$a" host)"
+    [ -n "$host" ] || host="github-$a"
+    configured_key="$(acct "$a" key)"
+    key="$(expand_home "$configured_key")"
+    if [ -z "$key" ]; then
+      configured_key="$(default_ssh_key "$a")"
+      key="$(expand_home "$configured_key")"
+      cfg --replace-all "account.$a.key" "$configured_key"
+    fi
+    email="$(first_email "$a")"
+    mkdir -p "$(dirname "$key")"
+    chmod 700 "$(dirname "$key")" 2>/dev/null || true
+    if [ -f "$key" ] && [ "$force" -ne 1 ]; then
+      printf 'Kept existing SSH key: %s\n' "$key"
+    else
+      if [ "$force" -eq 1 ]; then rm -f "$key" "$key.pub"; fi
+      comment="${email:-ghswitch-$a}"
+      ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "$key" </dev/null ||
+        die "failed to generate SSH key for account '$a'"
+      chmod 600 "$key" 2>/dev/null || true
+      chmod 644 "$key.pub" 2>/dev/null || true
+      printf 'Generated SSH key: %s\n' "$key"
+    fi
+    public_keys="${public_keys}${key}.pub"$'\n'
+    cfg --replace-all "account.$a.host" "$host"
+    cfg --replace-all "account.$a.key" "$configured_key"
+    wildcard_hosts="$wildcard_hosts $host"
+    marker="$host"
+    block=$(cat <<EOF
+# BEGIN ghswitch $marker
+Host $host
+    HostName github.com
+    User git
+    IdentityFile none
+    IdentityFile $key
+    IdentitiesOnly yes
+    IdentityAgent none
+# END ghswitch $marker
+EOF
+)
+    setup_ssh_config "$ssh_config" "$block" "$marker"
+  done
+
+  marker="github.com"
+  block=$(cat <<'EOF'
+# BEGIN ghswitch github.com
+Host github.com
+    IdentityFile none
+    IdentityFile /dev/null
+    IdentitiesOnly yes
+    IdentityAgent none
+# END ghswitch github.com
+EOF
+)
+  setup_ssh_config "$ssh_config" "$block" "$marker"
+  exclude_ghswitch_hosts_from_ssh_wildcard "$ssh_config" "$wildcard_hosts"
+  chmod 600 "$ssh_config" 2>/dev/null || true
+  printf 'SSH config updated: %s\n' "$ssh_config"
+  printf 'Public keys are ready to add to GitHub:\n'
+  printf '%s' "$public_keys" | while IFS= read -r public_key; do
+    [ -n "$public_key" ] && printf '  %s\n' "$public_key"
+  done
+}
+
+usage() {
+  cat <<EOF
+ghswitch $VERSION - keep GitHub accounts apart
+
+Setup (once)
+  ghswitch init               define the accounts (login, ssh alias, key, name, e-mail, directory)
+  ghswitch install            guard hooks + no fallback identity + per-directory identity
+  ghswitch ssh-snippet [--append] print or install the fail-closed stanza for bare github.com
+  ghswitch setup-ssh [--force] generate account SSH keys and update ~/.ssh/config
+  ghswitch doctor [--fix]     offline checks; --fix trims key-path whitespace and adds the SSH stanza
+  ghswitch verify             online check: which GitHub user does each alias really log in as?
+
+Every day
+  ghswitch use <account>      bind the current repository (identity + remotes rewritten to the alias)
+  ghswitch clone <account> <owner/repo|url> [dir]
+  ghswitch status             who is this repository, what would the guards say
+  eval "\$(ghswitch env <account>)"   switch the current shell (identity + key); undo: eval "\$(ghswitch env --off)"
+
+Other
+  ghswitch audit              does this repository's history contain commits of the other account?
+  ghswitch list | uninstall | help
+
+Bypass (deliberate, one command): GHSWITCH_BYPASS=1 git push ...
+Config: $CONFIG
+EOF
+}
+
+cmd_needs_git() {
+  case "$1" in
+    init|install|uninstall|use|switch|env|clone|status|st|doctor|verify|audit|list|ls) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+
+  if [ "$cmd" != "hook" ] && cmd_needs_git "$cmd"; then
+    local check_gh=0
+    if [ "$cmd" = "init" ] || [ "$cmd" = "doctor" ]; then check_gh=1; fi
+    check_prereqs 1 "$check_gh"
+  fi
+
+  case "$cmd" in
+    hook) cmd_hook "$@" ;;
+    init) cmd_init "$@" ;;
+    install) cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    use | switch) cmd_use "$@" ;;
+    env) cmd_env "$@" ;;
+    clone) cmd_clone "$@" ;;
+    status | st) cmd_status "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    verify) cmd_verify "$@" ;;
+    audit) cmd_audit "$@" ;;
+    list | ls) cmd_list "$@" ;;
+    ssh-snippet) cmd_ssh_snippet "$@" ;;
+    setup-ssh | ssh-setup) cmd_setup_ssh "$@" ;;
+    version | --version | -V) printf 'ghswitch %s\n' "$VERSION" ;;
+    help | --help | -h) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+# Run only when executed (not when sourced by the self-test).
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
